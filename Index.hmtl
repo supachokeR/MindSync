@@ -1,0 +1,437 @@
+import React, { useState, useEffect } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, onAuthStateChanged } from 'firebase/auth';
+import { getFirestore, doc, setDoc, updateDoc, onSnapshot, getDoc } from 'firebase/firestore';
+import { Heart, Play, Users, LogOut, Skull, Trophy, Sparkles } from 'lucide-react';
+
+// 1. นำค่า Firebase Config ของคุณมาใส่ตรงนี้
+// (ได้จากการสมัคร firebase.google.com -> สร้างโปรเจกต์ -> สร้าง Web App)
+const firebaseConfig = {
+  apiKey: "ใส่_API_KEY_ของคุณที่นี่",
+  authDomain: "ใส่_AUTH_DOMAIN_ของคุณที่นี่",
+  projectId: "ใส่_PROJECT_ID_ของคุณที่นี่",
+  storageBucket: "ใส่_STORAGE_BUCKET_ของคุณที่นี่",
+  messagingSenderId: "ใส่_MESSAGING_SENDER_ID_ของคุณที่นี่",
+  appId: "ใส่_APP_ID_ของคุณที่นี่"
+};
+
+const app = initializeApp(firebaseConfig);
+const auth = getAuth(app);
+const db = getFirestore(app);
+
+// --- Utility Functions ---
+const generateRoomCode = () => Math.random().toString(36).substring(2, 6).toUpperCase();
+
+const dealCards = (level, players) => {
+  let deck = Array.from({ length: 100 }, (_, i) => i + 1);
+  for (let i = deck.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [deck[i], deck[j]] = [deck[j], deck[i]];
+  }
+  let cardsInHands = {};
+  players.forEach(p => {
+    cardsInHands[p.id] = deck.splice(0, level).sort((a, b) => a - b);
+  });
+  return cardsInHands;
+};
+
+// --- Main Component ---
+export default function App() {
+  const [user, setUser] = useState(null);
+  const [playerName, setPlayerName] = useState('');
+  const [roomId, setRoomId] = useState('');
+  const [roomData, setRoomData] = useState(null);
+  const [joinCode, setJoinCode] = useState('');
+  const [error, setError] = useState('');
+  const [isFlashing, setIsFlashing] = useState(false);
+
+  useEffect(() => {
+    signInAnonymously(auth).catch(err => {
+      console.error("Auth error:", err);
+      setError("ไม่สามารถเชื่อมต่อระบบได้ (ตรวจสอบ Firebase Config)");
+    });
+
+    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+      setUser(currentUser);
+    });
+    return () => unsubscribe();
+  }, []);
+
+  useEffect(() => {
+    if (!user || !roomId) return;
+
+    // เปลี่ยน Path ฐานข้อมูลให้เป็นแบบสากล
+    const roomRef = doc(db, 'rooms', roomId);
+    const unsubscribe = onSnapshot(roomRef, (snapshot) => {
+      if (snapshot.exists()) {
+        const data = snapshot.data();
+        if (roomData && data.lastPlayMistake && data.lastPlayMistake !== roomData.lastPlayMistake) {
+          setIsFlashing(true);
+          setTimeout(() => setIsFlashing(false), 500);
+        }
+        setRoomData(data);
+      } else {
+        setRoomData(null);
+        setRoomId('');
+        setError("ไม่พบห้องนี้ หรือห้องถูกปิดไปแล้ว");
+      }
+    });
+
+    return () => unsubscribe();
+  }, [user, roomId]);
+
+  const handleCreateRoom = async () => {
+    if (!playerName.trim()) return setError("กรุณาใส่ชื่อของคุณ");
+    if (!user) return setError("กำลังเชื่อมต่อระบบ...");
+
+    const newRoomId = generateRoomCode();
+    const roomRef = doc(db, 'rooms', newRoomId);
+    
+    try {
+      await setDoc(roomRef, {
+        id: newRoomId,
+        hostId: user.uid,
+        status: 'waiting',
+        level: 1,
+        lives: 3,
+        players: [{ id: user.uid, name: playerName }],
+        cardsInHands: {},
+        playedCards: [],
+        lastPlayMistake: 0,
+        createdAt: new Date().toISOString()
+      });
+      setRoomId(newRoomId);
+      setError('');
+    } catch (err) {
+      console.error(err);
+      setError("สร้างห้องไม่สำเร็จ (คุณใส่ Firebase Config หรือยัง?)");
+    }
+  };
+
+  const handleJoinRoom = async (e) => {
+    e?.preventDefault();
+    if (!playerName.trim() || !joinCode.trim()) return setError("ใส่ข้อมูลให้ครบถ้วน");
+    if (!user) return;
+
+    const code = joinCode.trim().toUpperCase();
+    const roomRef = doc(db, 'rooms', code);
+    
+    try {
+      const snapshot = await getDoc(roomRef);
+      if (!snapshot.exists()) return setError("ไม่พบรหัสห้องนี้");
+      
+      const data = snapshot.data();
+      if (data.status !== 'waiting') return setError("ห้องนี้กำลังเล่นอยู่");
+      if (data.players.length >= 4) return setError("ห้องเต็มแล้ว");
+      if (data.players.find(p => p.id === user.uid)) {
+        setRoomId(code);
+        return;
+      }
+
+      await updateDoc(roomRef, {
+        players: [...data.players, { id: user.uid, name: playerName }]
+      });
+      setRoomId(code);
+      setError('');
+    } catch (err) {
+      setError("เข้าร่วมห้องไม่สำเร็จ");
+    }
+  };
+
+  const handleStartGame = async () => {
+    if (!roomData || roomData.hostId !== user.uid) return;
+    const roomRef = doc(db, 'rooms', roomId);
+    const initialHands = dealCards(1, roomData.players);
+    const startingLives = roomData.players.length === 4 ? 4 : 3;
+
+    await updateDoc(roomRef, {
+      status: 'playing',
+      level: 1,
+      lives: startingLives,
+      cardsInHands: initialHands,
+      playedCards: [],
+      lastPlayMistake: 0
+    });
+  };
+
+  const handlePlayCard = async (card) => {
+    if (!roomData || roomData.status !== 'playing' || !roomData.cardsInHands[user.uid]) return;
+    const roomRef = doc(db, 'rooms', roomId);
+    
+    const newHands = JSON.parse(JSON.stringify(roomData.cardsInHands));
+    let newLives = roomData.lives;
+    let mistakeMade = false;
+
+    newHands[user.uid] = newHands[user.uid].filter(c => c !== card);
+
+    Object.keys(newHands).forEach(pid => {
+      const lowerCards = newHands[pid].filter(c => c < card);
+      if (lowerCards.length > 0) {
+        mistakeMade = true;
+        newHands[pid] = newHands[pid].filter(c => c > card);
+      }
+    });
+
+    if (mistakeMade) newLives -= 1;
+
+    const isLevelComplete = Object.values(newHands).every(hand => hand.length === 0);
+    let nextStatus = roomData.status;
+    let nextLevel = roomData.level;
+    let nextHands = newHands;
+    let nextPlayed = [...roomData.playedCards, card];
+
+    if (newLives <= 0) {
+      nextStatus = 'lost';
+    } else if (isLevelComplete) {
+      if (nextLevel === 10) {
+        nextStatus = 'won';
+      } else {
+        nextLevel += 1;
+        if (nextLevel % 3 === 0) newLives += 1;
+        nextHands = dealCards(nextLevel, roomData.players);
+        nextPlayed = []; 
+      }
+    }
+
+    await updateDoc(roomRef, {
+      cardsInHands: nextHands,
+      lives: newLives,
+      status: nextStatus,
+      level: nextLevel,
+      playedCards: nextPlayed,
+      lastPlayMistake: mistakeMade ? Date.now() : roomData.lastPlayMistake
+    });
+  };
+
+  const handleLeaveRoom = () => {
+    setRoomId('');
+    setRoomData(null);
+  };
+
+  const handleResetGame = async () => {
+    if (!roomData || roomData.hostId !== user.uid) return;
+    const roomRef = doc(db, 'rooms', roomId);
+    await updateDoc(roomRef, {
+      status: 'waiting',
+      level: 1,
+      playedCards: [],
+      cardsInHands: {}
+    });
+  };
+
+  // --- Renders ---
+  if (!user) {
+    return (
+      <div className="min-h-screen bg-gray-900 flex items-center justify-center p-4">
+        <div className="text-white text-xl animate-pulse">กำลังโหลดระบบ...</div>
+      </div>
+    );
+  }
+
+  if (!roomId) {
+    return (
+      <div className="min-h-screen bg-gray-900 text-white flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-md bg-gray-800 rounded-3xl p-8 shadow-2xl border border-gray-700">
+          <div className="text-center mb-8">
+            <h1 className="text-4xl font-black bg-gradient-to-r from-purple-400 to-pink-500 bg-clip-text text-transparent mb-2">
+              ซิงค์ใจ ห้ามพูด
+            </h1>
+            <p className="text-gray-400 text-sm">เกมฝึกจิต ร่วมมือกันเรียงไพ่โดยห้ามสื่อสาร</p>
+          </div>
+
+          <div className="space-y-6">
+            <div>
+              <label className="block text-sm font-medium text-gray-400 mb-1">ชื่อของคุณ</label>
+              <input 
+                type="text" 
+                value={playerName}
+                onChange={e => setPlayerName(e.target.value)}
+                maxLength={10}
+                className="w-full bg-gray-900 border border-gray-700 rounded-xl px-4 py-3 text-white focus:outline-none focus:border-purple-500 transition-colors"
+                placeholder="ใส่ชื่อเล่น..."
+              />
+            </div>
+
+            <button 
+              onClick={handleCreateRoom}
+              className="w-full bg-purple-600 hover:bg-purple-700 text-white font-bold py-3 rounded-xl transition-transform active:scale-95 flex items-center justify-center gap-2"
+            >
+              <Users size={20} /> สร้างห้องใหม่
+            </button>
+
+            <div className="relative flex py-2 items-center">
+              <div className="flex-grow border-t border-gray-700"></div>
+              <span className="flex-shrink-0 mx-4 text-gray-500 text-sm">หรือ</span>
+              <div className="flex-grow border-t border-gray-700"></div>
+            </div>
+
+            <form onSubmit={handleJoinRoom} className="flex gap-2">
+              <input 
+                type="text" 
+                value={joinCode}
+                onChange={e => setJoinCode(e.target.value.toUpperCase())}
+                maxLength={4}
+                className="w-2/3 bg-gray-900 border border-gray-700 rounded-xl px-4 py-3 text-white text-center font-bold tracking-widest focus:outline-none focus:border-pink-500 uppercase"
+                placeholder="รหัส 4 ตัว"
+              />
+              <button 
+                type="submit"
+                className="w-1/3 bg-pink-600 hover:bg-pink-700 text-white font-bold py-3 rounded-xl transition-transform active:scale-95"
+              >
+                เข้าร่วม
+              </button>
+            </form>
+
+            {error && <p className="text-red-400 text-sm text-center font-medium bg-red-900/20 p-2 rounded-lg">{error}</p>}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  if (roomData && roomData.status === 'waiting') {
+    const isHost = roomData.hostId === user.uid;
+    
+    return (
+      <div className="min-h-screen bg-gray-900 text-white flex flex-col items-center justify-center p-6">
+        <div className="w-full max-w-md bg-gray-800 rounded-3xl p-8 shadow-2xl border border-gray-700 relative overflow-hidden">
+          <button onClick={handleLeaveRoom} className="absolute top-4 right-4 text-gray-400 hover:text-white">
+            <LogOut size={24} />
+          </button>
+          <div className="text-center mb-8 mt-4">
+            <h2 className="text-sm text-gray-400 mb-1">รหัสห้องของคุณคือ</h2>
+            <div className="text-5xl font-black tracking-widest text-purple-400">{roomId}</div>
+          </div>
+          <div className="bg-gray-900 rounded-2xl p-4 mb-8">
+            <h3 className="text-gray-400 text-sm font-medium mb-3 flex items-center gap-2">
+              <Users size={16} /> ผู้เล่นในห้อง ({roomData.players.length}/4)
+            </h3>
+            <ul className="space-y-2">
+              {roomData.players.map(p => (
+                <li key={p.id} className="flex items-center gap-3 bg-gray-800 p-3 rounded-xl border border-gray-700/50">
+                  <div className="w-8 h-8 rounded-full bg-gradient-to-br from-purple-500 to-pink-500 flex items-center justify-center font-bold text-sm">
+                    {p.name.charAt(0)}
+                  </div>
+                  <span className="font-medium text-lg">
+                    {p.name} {p.id === roomData.hostId && <span className="text-xs bg-purple-500/20 text-purple-300 px-2 py-1 rounded-full ml-2">หัวหน้าห้อง</span>}
+                  </span>
+                </li>
+              ))}
+            </ul>
+          </div>
+          {isHost ? (
+            <button 
+              onClick={handleStartGame}
+              disabled={roomData.players.length < 2}
+              className={`w-full font-bold py-4 rounded-xl transition-transform flex items-center justify-center gap-2 text-lg
+                ${roomData.players.length >= 2 
+                  ? 'bg-gradient-to-r from-purple-600 to-pink-600 text-white shadow-lg' 
+                  : 'bg-gray-700 text-gray-500'}`}
+            >
+              <Play size={24} /> เริ่มเกม
+            </button>
+          ) : (
+            <div className="text-center text-gray-400 py-4 animate-pulse">รอหัวหน้าห้องเริ่มเกม...</div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (roomData && ['playing', 'won', 'lost'].includes(roomData.status)) {
+    const myHand = roomData.cardsInHands[user.uid] || [];
+    const lastPlayedCard = roomData.playedCards[roomData.playedCards.length - 1];
+    const isHost = roomData.hostId === user.uid;
+
+    return (
+      <div className={`min-h-screen flex flex-col select-none transition-colors duration-300 ${isFlashing ? 'bg-red-900' : 'bg-gray-900'} text-white`}>
+        <header className="flex justify-between items-center p-4 bg-gray-800/80 border-b border-gray-700 sticky top-0 z-10">
+          <div className="flex items-center gap-4">
+            <div className="flex flex-col">
+              <span className="text-xs text-gray-400">ด่านที่</span>
+              <span className="text-2xl font-black text-purple-400">{roomData.level} <span className="text-sm text-gray-500">/ 10</span></span>
+            </div>
+            <div className="w-px h-8 bg-gray-700"></div>
+            <div className="flex gap-1 items-center">
+              {Array.from({ length: Math.max(0, roomData.lives) }).map((_, i) => (
+                <Heart key={i} size={20} className="fill-pink-500 text-pink-500" />
+              ))}
+              {roomData.lives <= 0 && <Skull size={24} className="text-red-500" />}
+            </div>
+          </div>
+          <button onClick={handleLeaveRoom} className="text-gray-500 hover:text-white p-2">
+            <LogOut size={20} />
+          </button>
+        </header>
+
+        <div className="flex flex-wrap gap-2 p-4 justify-center bg-gray-900/50">
+          {roomData.players.filter(p => p.id !== user.uid).map(p => {
+            const cardCount = roomData.cardsInHands[p.id]?.length || 0;
+            return (
+              <div key={p.id} className="flex items-center gap-2 bg-gray-800 px-3 py-1.5 rounded-full border border-gray-700 text-sm">
+                <span className="font-medium text-gray-300">{p.name}</span>
+                <span className="text-purple-400 font-bold bg-purple-900/50 px-2 rounded-full text-xs">
+                  {cardCount > 0 ? `${cardCount} ใบ` : 'หมด'}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="flex-1 flex flex-col items-center justify-center p-4 relative overflow-hidden">
+          {roomData.status === 'playing' ? (
+            <div className="relative z-10 w-full max-w-[200px] aspect-[2.5/3.5] bg-gradient-to-br from-gray-100 to-gray-300 rounded-2xl flex items-center justify-center border-4 border-white/10">
+              {lastPlayedCard ? (
+                <span className="text-8xl font-black text-gray-900">{lastPlayedCard}</span>
+              ) : (
+                <span className="text-gray-400 text-lg font-medium">เริ่มได้</span>
+              )}
+            </div>
+          ) : (
+            <div className="text-center z-10 bg-gray-800 p-8 rounded-3xl border border-gray-700 shadow-2xl">
+              {roomData.status === 'won' ? (
+                <><Trophy size={64} className="mx-auto text-yellow-400 mb-4" /><h2 className="text-3xl font-black text-white mb-2">ชนะแล้ว!</h2></>
+              ) : (
+                <><Skull size={64} className="mx-auto text-red-500 mb-4" /><h2 className="text-3xl font-black text-white mb-2">พ่ายแพ้!</h2></>
+              )}
+              {isHost ? (
+                <button onClick={handleResetGame} className="bg-white text-gray-900 font-bold px-8 py-3 rounded-full mt-4">เล่นใหม่</button>
+              ) : (
+                <p className="text-sm text-gray-500 mt-4">รอหัวหน้าห้อง...</p>
+              )}
+            </div>
+          )}
+        </div>
+
+        <div className="bg-gray-800 rounded-t-3xl p-6 border-t border-gray-700">
+          <div className="text-center mb-4 text-gray-400 text-sm font-medium flex items-center justify-center gap-2">
+            <Sparkles size={16} className="text-purple-400" /> การ์ดของคุณ (แตะใบซ้ายสุดเพื่อลง)
+          </div>
+          <div className="flex gap-2 overflow-x-auto pb-4 px-2 snap-x justify-center">
+            {myHand.length === 0 ? (
+              <div className="text-center text-gray-500 py-8 w-full border-2 border-dashed border-gray-700 rounded-xl">รอเพื่อนๆ...</div>
+            ) : (
+              myHand.map((card, index) => {
+                const isPlayable = index === 0 && roomData.status === 'playing';
+                return (
+                  <button
+                    key={card}
+                    disabled={!isPlayable}
+                    onClick={() => handlePlayCard(card)}
+                    className={`snap-center flex-shrink-0 w-24 h-36 rounded-xl flex items-center justify-center text-3xl font-black border-2 transition-all 
+                      ${isPlayable ? 'bg-gradient-to-b from-purple-500 to-indigo-600 border-purple-300 text-white' : 'bg-gray-700 border-gray-600 text-gray-400 opacity-80'}`}
+                  >
+                    {card}
+                  </button>
+                );
+              })
+            )}
+          </div>
+        </div>
+      </div>
+    );
+  }
+  return null;
+}
+
+
